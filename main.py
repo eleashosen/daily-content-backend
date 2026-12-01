@@ -4,6 +4,7 @@ import os
 import re
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime
@@ -151,6 +152,33 @@ def _bytes_to_jpeg_data_url(image_bytes: bytes) -> str:
     return f"data:image/jpeg;base64,{b64_str}"
 
 
+def _fetch_realistic_photo_via_web(prompt_text: str) -> Optional[bytes]:
+    encoded_prompt = urllib.parse.quote(prompt_text[:300])
+    seed = uuid.uuid4().int % 1000000
+    url = (
+        f"https://image.pollinations.ai/prompt/{encoded_prompt}"
+        f"?width=1080&height=1350&seed={seed}&nologo=true"
+    )
+    req = urllib.request.Request(
+        url=url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (DailyContentStudio/1.0)",
+            "Accept": "image/*",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            raw = resp.read()
+            if raw and len(raw) > 2000:
+                # Verify it is a valid image
+                Image.open(BytesIO(raw)).verify()
+                return raw
+    except Exception as exc:
+        print(f"[Web realistic image fallback] {type(exc).__name__}: {exc}", flush=True)
+    return None
+
+
 def _fallback_photo_data_url(topic: str) -> str:
     img = Image.new("RGB", (800, 1000), color=(32, 41, 56))
     draw = ImageDraw.Draw(img)
@@ -256,7 +284,7 @@ def generate_text_and_prompt(topic: str, slot: int) -> GeneratedContentSchema:
 
 def generate_realistic_image_data_url(image_prompt: str, topic: str) -> str:
     final_prompt = (
-        f"Generate an authentic real-world photograph, natural daylight, "
+        f"Authentic real-world photograph, natural daylight, "
         f"realistic textures, natural depth of field, no text, no watermark: {image_prompt}"
     )
 
@@ -275,6 +303,10 @@ def generate_realistic_image_data_url(image_prompt: str, topic: str) -> str:
             except Exception as exc:
                 print(f"[Image model {model_name} skipped] {type(exc).__name__}: {exc}", flush=True)
                 continue
+
+    web_bytes = _fetch_realistic_photo_via_web(final_prompt)
+    if web_bytes:
+        return _bytes_to_jpeg_data_url(web_bytes)
 
     return _fallback_photo_data_url(topic)
 
