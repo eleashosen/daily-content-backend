@@ -14,12 +14,15 @@ from google.genai import types
 from PIL import Image
 from pydantic import BaseModel
 
-# --- Configuration ---
+# --- Environment & Model Configuration ---
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 CRON_SECRET = os.getenv("CRON_SECRET", "change-this-secret-token").strip()
 
-TEXT_MODEL = "gemini-2.5-flash"
-IMAGE_MODEL = "gemini-2.5-flash-image"
+TEXT_MODEL = os.getenv("TEXT_MODEL", "gemini-3.8-flash").strip()
+IMAGE_MODELS = [
+    os.getenv("IMAGE_MODEL", "gemini-2.5-flash-image").strip(),
+    TEXT_MODEL,
+]
 
 DATA_FILE = Path("data.json")
 
@@ -39,7 +42,7 @@ app.add_middleware(
 )
 
 
-# --- Models ---
+# --- Data Models ---
 class SettingsPayload(BaseModel):
     topics: List[str]
     slot_1_time: str = "09:00"
@@ -74,7 +77,7 @@ def load_store() -> dict:
         return data
     try:
         data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-        if "settings" not in data or "contents" not in data:
+        if not isinstance(data, dict) or "settings" not in data or "contents" not in data:
             data = default_store()
             save_store(data)
         return data
@@ -91,17 +94,45 @@ def save_store(data: dict) -> None:
     )
 
 
-# --- Gemini Text + Realistic Image ---
+def _extract_image_bytes(response) -> Optional[bytes]:
+    candidates = getattr(response, "candidates", None) or []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            inline_data = getattr(part, "inline_data", None)
+            if inline_data and getattr(inline_data, "data", None):
+                raw_data = inline_data.data
+                if isinstance(raw_data, bytes):
+                    return raw_data
+                if isinstance(raw_data, str):
+                    try:
+                        return base64.b64decode(raw_data)
+                    except Exception:
+                        continue
+    return None
+
+
+def _bytes_to_jpeg_data_url(image_bytes: bytes) -> str:
+    img = Image.open(BytesIO(image_bytes)).convert("RGB")
+    img.thumbnail((1080, 1350))
+    buffered = BytesIO()
+    img.save(buffered, format="JPEG", quality=85, optimize=True)
+    b64_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
+    return f"data:image/jpeg;base64,{b64_str}"
+
+
+# --- Gemini Generators ---
 def generate_text_and_prompt(topic: str, slot: int) -> GeneratedContentSchema:
     prompt = f"""
     Create a social media post for Slot #{slot} based on this topic: "{topic}".
-    Write an engaging hook, a practical caption, 4 to 6 relevant hashtags,
+    Write an engaging hook, a clear practical caption, 4 to 6 relevant hashtags,
     and a detailed realistic_image_prompt describing a real-world photograph matching the post.
 
     Strict rules for realistic_image_prompt:
     - Real-world candid or editorial photograph, natural lighting, authentic textures, realistic camera lens and depth of field.
-    - Never use cartoon, illustration, anime, or 3D render style.
-    - Avoid text, watermarks, or random letters inside the image.
+    - No cartoon, illustration, anime, or 3D render style.
+    - No text, watermarks, or random letters inside the image.
     """
     response = client.models.generate_content(
         model=TEXT_MODEL,
@@ -111,42 +142,51 @@ def generate_text_and_prompt(topic: str, slot: int) -> GeneratedContentSchema:
             response_schema=GeneratedContentSchema,
         ),
     )
+    if not response.text:
+        raise RuntimeError("Empty text response from Gemini model.")
     return GeneratedContentSchema.model_validate_json(response.text)
 
 
 def generate_realistic_image_data_url(image_prompt: str) -> str:
     final_prompt = (
-        f"Authentic real-world photograph, natural lighting, realistic textures, "
-        f"natural depth of field, no text, no watermark: {image_prompt}"
-    )
-    response = client.models.generate_content(
-        model=IMAGE_MODEL,
-        contents=final_prompt,
-        config=types.GenerateContentConfig(
-            response_modalities=["IMAGE"],
-            image_config=types.ImageConfig(aspect_ratio="4:5"),
-        ),
+        f"Generate an authentic real-world photograph, natural daylight, "
+        f"realistic textures, natural depth of field, no text, no watermark: {image_prompt}"
     )
 
-    image_bytes: Optional[bytes] = None
-    if response.candidates and response.candidates[0].content:
-        for part in response.candidates[0].content.parts:
-            if part.inline_data and part.inline_data.data:
-                image_bytes = part.inline_data.data
-                break
+    last_error: Optional[Exception] = None
+    seen_models = set()
 
-    if not image_bytes:
-        raise RuntimeError("No image data returned by model.")
+    for model_name in IMAGE_MODELS:
+        if not model_name or model_name in seen_models:
+            continue
+        seen_models.add(model_name)
 
-    img = Image.open(BytesIO(image_bytes)).convert("RGB")
-    img.thumbnail((1080, 1350))
-    buffered = BytesIO()
-    img.save(buffered, format="JPEG", quality=85, optimize=True)
-    b64_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-    return f"data:image/jpeg;base64,{b64_str}"
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=final_prompt,
+            )
+            image_bytes = _extract_image_bytes(response)
+            if image_bytes:
+                return _bytes_to_jpeg_data_url(image_bytes)
+            last_error = RuntimeError(f"No image returned by model {model_name}")
+        except Exception as exc:
+            last_error = exc
+            continue
+
+    raise RuntimeError(f"Failed to generate realistic image: {last_error}")
 
 
-# --- Endpoints ---
+# --- API Routes ---
+@app.get("/")
+def root_status():
+    return {
+        "service": "Daily Content & Realistic Image API",
+        "status": "running",
+        "text_model": TEXT_MODEL,
+    }
+
+
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
@@ -163,6 +203,7 @@ def update_settings(payload: SettingsPayload):
     cleaned_topics = [t.strip() for t in payload.topics if t.strip()]
     if not cleaned_topics:
         raise HTTPException(status_code=400, detail="At least one valid topic is required.")
+
     store = load_store()
     store["settings"] = {
         "topics": cleaned_topics,
@@ -213,8 +254,11 @@ def run_scheduled_generation(
     today_str = datetime.now().strftime("%Y-%m-%d")
     topic = topics[(slot - 1) % len(topics)]
 
-    content_data = generate_text_and_prompt(topic=topic, slot=slot)
-    image_data_url = generate_realistic_image_data_url(content_data.realistic_image_prompt)
+    try:
+        content_data = generate_text_and_prompt(topic=topic, slot=slot)
+        image_data_url = generate_realistic_image_data_url(content_data.realistic_image_prompt)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Generation failed: {str(exc)}")
 
     hashtags_formatted = " ".join(
         tag if tag.startswith("#") else f"#{tag}" for tag in content_data.hashtags
