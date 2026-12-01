@@ -3,6 +3,8 @@ import json
 import os
 import re
 import traceback
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime
 from io import BytesIO
@@ -17,17 +19,19 @@ from pydantic import BaseModel
 
 # --- Environment & Model Configuration ---
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 CRON_SECRET = os.getenv("CRON_SECRET", "change-this-secret-token").strip()
 
 TEXT_MODEL = os.getenv("TEXT_MODEL", "gemini-3.8-flash").strip()
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-2.5-flash-image").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free").strip()
 
 DATA_FILE = Path("data.json")
 
-if not GEMINI_API_KEY:
-    raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
+if not GEMINI_API_KEY and not OPENROUTER_API_KEY:
+    raise RuntimeError("At least one of GEMINI_API_KEY or OPENROUTER_API_KEY must be set.")
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 app = FastAPI(title="Daily Content & Realistic Image API")
 
@@ -103,6 +107,22 @@ def _extract_json_block(raw_text: str) -> dict:
     return json.loads(cleaned)
 
 
+def _normalize_schema(parsed: dict, topic: str) -> GeneratedContentSchema:
+    hashtags = parsed.get("hashtags") or []
+    if isinstance(hashtags, str):
+        hashtags = [t.strip() for t in hashtags.split() if t.strip()]
+
+    return GeneratedContentSchema(
+        hook=str(parsed.get("hook") or f"Key insight on {topic}"),
+        caption=str(parsed.get("caption") or f"Practical thoughts about {topic}."),
+        hashtags=[str(h) for h in hashtags][:6],
+        realistic_image_prompt=str(
+            parsed.get("realistic_image_prompt")
+            or f"Realistic editorial photograph of {topic}, natural daylight, authentic textures, no text"
+        ),
+    )
+
+
 def _extract_image_bytes(response) -> Optional[bytes]:
     candidates = getattr(response, "candidates", None) or []
     for candidate in candidates:
@@ -142,9 +162,9 @@ def _fallback_photo_data_url(topic: str) -> str:
     return f"data:image/jpeg;base64,{b64_str}"
 
 
-# --- Gemini Generators ---
-def generate_text_and_prompt(topic: str, slot: int) -> GeneratedContentSchema:
-    prompt = f"""
+# --- Text & Image Generators ---
+def _build_post_prompt(topic: str, slot: int) -> str:
+    return f"""
     Create a social media post for Slot #{slot} based on this topic: "{topic}".
     Return ONLY valid JSON with these exact keys:
     {{
@@ -154,28 +174,84 @@ def generate_text_and_prompt(topic: str, slot: int) -> GeneratedContentSchema:
       "realistic_image_prompt": "detailed real-world photograph description with natural lighting, authentic textures, realistic camera lens, no cartoon, no 3D render, no text or watermark"
     }}
     """
-    response = client.models.generate_content(
+
+
+def _generate_via_gemini(prompt: str, topic: str) -> GeneratedContentSchema:
+    if not gemini_client:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+    response = gemini_client.models.generate_content(
         model=TEXT_MODEL,
         contents=prompt,
     )
     raw_text = getattr(response, "text", None) or ""
     if not raw_text.strip():
-        raise RuntimeError("Empty text response from Gemini model.")
-
+        raise RuntimeError("Empty text response from Gemini.")
     parsed = _extract_json_block(raw_text)
-    hashtags = parsed.get("hashtags") or []
-    if isinstance(hashtags, str):
-        hashtags = [t.strip() for t in hashtags.split() if t.strip()]
+    return _normalize_schema(parsed, topic)
 
-    return GeneratedContentSchema(
-        hook=str(parsed.get("hook") or f"Key insight on {topic}"),
-        caption=str(parsed.get("caption") or f"Practical thoughts about {topic}."),
-        hashtags=[str(h) for h in hashtags][:6],
-        realistic_image_prompt=str(
-            parsed.get("realistic_image_prompt")
-            or f"Realistic editorial photograph of {topic}, natural daylight, authentic textures, no text"
-        ),
+
+def _generate_via_openrouter(prompt: str, topic: str) -> GeneratedContentSchema:
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("OPENROUTER_API_KEY is not configured.")
+
+    payload = {
+        "model": OPENROUTER_MODEL,
+        "messages": [
+            {"role": "user", "content": prompt},
+        ],
+    }
+    req = urllib.request.Request(
+        url="https://openrouter.ai/api/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://daily-content-backend-1.onrender.com",
+            "X-Title": "Daily Content Backend",
+        },
+        method="POST",
     )
+
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"OpenRouter HTTP {exc.code}: {err_body}") from exc
+
+    choices = body.get("choices") or []
+    message = (choices[0].get("message") if choices else {}) or {}
+    content = message.get("content") or ""
+    if isinstance(content, list):
+        content = "".join(
+            part.get("text", "") for part in content if isinstance(part, dict)
+        )
+    if not str(content).strip():
+        raise RuntimeError("Empty text response from OpenRouter.")
+
+    parsed = _extract_json_block(str(content))
+    return _normalize_schema(parsed, topic)
+
+
+def generate_text_and_prompt(topic: str, slot: int) -> GeneratedContentSchema:
+    prompt = _build_post_prompt(topic=topic, slot=slot)
+    errors = []
+
+    if gemini_client:
+        try:
+            return _generate_via_gemini(prompt, topic)
+        except Exception as exc:
+            print(f"[Gemini text fallback] {type(exc).__name__}: {exc}", flush=True)
+            errors.append(f"Gemini: {exc}")
+
+    if OPENROUTER_API_KEY:
+        try:
+            return _generate_via_openrouter(prompt, topic)
+        except Exception as exc:
+            print(f"[OpenRouter text error] {type(exc).__name__}: {exc}", flush=True)
+            errors.append(f"OpenRouter: {exc}")
+
+    raise RuntimeError(" | ".join(errors) if errors else "No text generator available.")
 
 
 def generate_realistic_image_data_url(image_prompt: str, topic: str) -> str:
@@ -184,19 +260,21 @@ def generate_realistic_image_data_url(image_prompt: str, topic: str) -> str:
         f"realistic textures, natural depth of field, no text, no watermark: {image_prompt}"
     )
 
-    for model_name in [IMAGE_MODEL, TEXT_MODEL]:
-        if not model_name:
-            continue
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=final_prompt,
-            )
-            image_bytes = _extract_image_bytes(response)
-            if image_bytes:
-                return _bytes_to_jpeg_data_url(image_bytes)
-        except Exception:
-            continue
+    if gemini_client:
+        for model_name in [IMAGE_MODEL, TEXT_MODEL]:
+            if not model_name:
+                continue
+            try:
+                response = gemini_client.models.generate_content(
+                    model=model_name,
+                    contents=final_prompt,
+                )
+                image_bytes = _extract_image_bytes(response)
+                if image_bytes:
+                    return _bytes_to_jpeg_data_url(image_bytes)
+            except Exception as exc:
+                print(f"[Image model {model_name} skipped] {type(exc).__name__}: {exc}", flush=True)
+                continue
 
     return _fallback_photo_data_url(topic)
 
@@ -207,8 +285,10 @@ def root_status():
     return {
         "service": "Daily Content & Realistic Image API",
         "status": "running",
+        "gemini_enabled": bool(gemini_client),
+        "openrouter_enabled": bool(OPENROUTER_API_KEY),
         "text_model": TEXT_MODEL,
-        "image_model": IMAGE_MODEL,
+        "openrouter_model": OPENROUTER_MODEL,
     }
 
 
