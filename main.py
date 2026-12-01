@@ -114,12 +114,12 @@ def _normalize_schema(parsed: dict, topic: str) -> GeneratedContentSchema:
         hashtags = [t.strip() for t in hashtags.split() if t.strip()]
 
     return GeneratedContentSchema(
-        hook=str(parsed.get("hook") or f"Key insight on {topic}"),
-        caption=str(parsed.get("caption") or f"Practical thoughts about {topic}."),
+        hook=str(parsed.get("hook") or f"Focus on {topic} today"),
+        caption=str(parsed.get("caption") or f"Key takeaways about {topic}."),
         hashtags=[str(h) for h in hashtags][:6],
         realistic_image_prompt=str(
             parsed.get("realistic_image_prompt")
-            or f"Realistic editorial photograph of {topic}, natural daylight, authentic textures, no text"
+            or f"Realistic real-world photograph specifically showing {topic}, natural daylight, authentic textures, no text or watermark"
         ),
     )
 
@@ -171,7 +171,6 @@ def _fetch_realistic_photo_via_web(prompt_text: str) -> Optional[bytes]:
         with urllib.request.urlopen(req, timeout=45) as resp:
             raw = resp.read()
             if raw and len(raw) > 2000:
-                # Verify it is a valid image
                 Image.open(BytesIO(raw)).verify()
                 return raw
     except Exception as exc:
@@ -191,15 +190,36 @@ def _fallback_photo_data_url(topic: str) -> str:
 
 
 # --- Text & Image Generators ---
-def _build_post_prompt(topic: str, slot: int) -> str:
+def _build_post_prompt(topic: str, slot: int, all_topics: List[str]) -> str:
+    slot_angle = (
+        "practical morning action tip and real-world example"
+        if slot == 1
+        else "deeper insight, common mistake to avoid, and takeaway"
+    )
+    other_topics = [t for t in all_topics if t != topic]
+    avoid_clause = (
+        f"Do NOT drift into unrelated topics such as: {', '.join(other_topics[:4])}."
+        if other_topics
+        else "Stay strictly focused on the given topic."
+    )
+
     return f"""
-    Create a social media post for Slot #{slot} based on this topic: "{topic}".
+    You are creating a social media post strictly about THIS exact topic: "{topic}".
+    Slot #{slot} focus: {slot_angle}.
+
+    Strict Rules:
+    1. Every single sentence in "hook", "caption", and "realistic_image_prompt" MUST be directly about "{topic}".
+    2. {avoid_clause}
+    3. Do NOT write generic motivational quotes or unrelated advice unless it directly explains or demonstrates "{topic}".
+    4. If "{topic}" is written in Bengali (Bangla), write the "hook" and "caption" in natural, clear Bengali (with relevant hashtags and an English "realistic_image_prompt" for best photo generation). If "{topic}" is in English, write in clear English.
+    5. "realistic_image_prompt" must describe a real-world photograph specifically showing "{topic}" in action, with natural lighting, authentic textures, realistic camera lens, no cartoon, no 3D render, no text or watermark.
+
     Return ONLY valid JSON with these exact keys:
     {{
-      "hook": "short engaging opening line",
-      "caption": "clear practical post body",
-      "hashtags": ["#tag1", "#tag2", "#tag3", "#tag4"],
-      "realistic_image_prompt": "detailed real-world photograph description with natural lighting, authentic textures, realistic camera lens, no cartoon, no 3D render, no text or watermark"
+      "hook": "short engaging hook directly about {topic}",
+      "caption": "clear practical post body directly focused on {topic}",
+      "hashtags": ["#relevantTag1", "#relevantTag2", "#relevantTag3", "#relevantTag4"],
+      "realistic_image_prompt": "detailed real-world photograph specifically depicting {topic}"
     }}
     """
 
@@ -261,8 +281,16 @@ def _generate_via_openrouter(prompt: str, topic: str) -> GeneratedContentSchema:
     return _normalize_schema(parsed, topic)
 
 
-def generate_text_and_prompt(topic: str, slot: int) -> GeneratedContentSchema:
-    prompt = _build_post_prompt(topic=topic, slot=slot)
+def generate_text_and_prompt(
+    topic: str,
+    slot: int,
+    all_topics: Optional[List[str]] = None,
+) -> GeneratedContentSchema:
+    prompt = _build_post_prompt(
+        topic=topic,
+        slot=slot,
+        all_topics=all_topics or [topic],
+    )
     errors = []
 
     if gemini_client:
@@ -284,7 +312,7 @@ def generate_text_and_prompt(topic: str, slot: int) -> GeneratedContentSchema:
 
 def generate_realistic_image_data_url(image_prompt: str, topic: str) -> str:
     final_prompt = (
-        f"Authentic real-world photograph, natural daylight, "
+        f"Authentic real-world photograph specifically about '{topic}', natural daylight, "
         f"realistic textures, natural depth of field, no text, no watermark: {image_prompt}"
     )
 
@@ -384,7 +412,7 @@ def run_scheduled_generation(
         raise HTTPException(status_code=400, detail="Slot must be 1 or 2.")
 
     store = load_store()
-    topics = store["settings"].get("topics", [])
+    topics = [t.strip() for t in store["settings"].get("topics", []) if str(t).strip()]
     if not topics:
         raise HTTPException(status_code=400, detail="No topics configured.")
 
@@ -392,7 +420,11 @@ def run_scheduled_generation(
     topic = topics[(slot - 1) % len(topics)]
 
     try:
-        content_data = generate_text_and_prompt(topic=topic, slot=slot)
+        content_data = generate_text_and_prompt(
+            topic=topic,
+            slot=slot,
+            all_topics=topics,
+        )
         image_data_url = generate_realistic_image_data_url(
             content_data.realistic_image_prompt,
             topic=topic,
