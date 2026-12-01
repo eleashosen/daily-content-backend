@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import re
 import uuid
 from datetime import datetime
 from io import BytesIO
@@ -10,8 +11,7 @@ from typing import List, Optional
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
-from google.genai import types
-from PIL import Image
+from PIL import Image, ImageDraw
 from pydantic import BaseModel
 
 # --- Environment & Model Configuration ---
@@ -19,10 +19,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 CRON_SECRET = os.getenv("CRON_SECRET", "change-this-secret-token").strip()
 
 TEXT_MODEL = os.getenv("TEXT_MODEL", "gemini-3.8-flash").strip()
-IMAGE_MODELS = [
-    os.getenv("IMAGE_MODEL", "gemini-2.5-flash-image").strip(),
-    TEXT_MODEL,
-]
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-2.5-flash-image").strip()
 
 DATA_FILE = Path("data.json")
 
@@ -94,6 +91,17 @@ def save_store(data: dict) -> None:
     )
 
 
+def _extract_json_block(raw_text: str) -> dict:
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        cleaned = cleaned[start : end + 1]
+    return json.loads(cleaned)
+
+
 def _extract_image_bytes(response) -> Optional[bytes]:
     candidates = getattr(response, "candidates", None) or []
     for candidate in candidates:
@@ -122,45 +130,62 @@ def _bytes_to_jpeg_data_url(image_bytes: bytes) -> str:
     return f"data:image/jpeg;base64,{b64_str}"
 
 
+def _fallback_photo_data_url(topic: str) -> str:
+    img = Image.new("RGB", (800, 1000), color=(32, 41, 56))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([40, 40, 760, 960], outline=(148, 163, 184), width=3)
+    draw.text((80, 460), f"Topic: {topic[:45]}", fill=(241, 245, 249))
+    buffered = BytesIO()
+    img.save(buffered, format="JPEG", quality=80)
+    b64_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
+    return f"data:image/jpeg;base64,{b64_str}"
+
+
 # --- Gemini Generators ---
 def generate_text_and_prompt(topic: str, slot: int) -> GeneratedContentSchema:
     prompt = f"""
     Create a social media post for Slot #{slot} based on this topic: "{topic}".
-    Write an engaging hook, a clear practical caption, 4 to 6 relevant hashtags,
-    and a detailed realistic_image_prompt describing a real-world photograph matching the post.
-
-    Strict rules for realistic_image_prompt:
-    - Real-world candid or editorial photograph, natural lighting, authentic textures, realistic camera lens and depth of field.
-    - No cartoon, illustration, anime, or 3D render style.
-    - No text, watermarks, or random letters inside the image.
+    Return ONLY valid JSON with these exact keys:
+    {{
+      "hook": "short engaging opening line",
+      "caption": "clear practical post body",
+      "hashtags": ["#tag1", "#tag2", "#tag3", "#tag4"],
+      "realistic_image_prompt": "detailed real-world photograph description with natural lighting, authentic textures, realistic camera lens, no cartoon, no 3D render, no text or watermark"
+    }}
     """
     response = client.models.generate_content(
         model=TEXT_MODEL,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=GeneratedContentSchema,
+    )
+    raw_text = getattr(response, "text", None) or ""
+    if not raw_text.strip():
+        raise RuntimeError("Empty text response from Gemini model.")
+
+    parsed = _extract_json_block(raw_text)
+    hashtags = parsed.get("hashtags") or []
+    if isinstance(hashtags, str):
+        hashtags = [t.strip() for t in hashtags.split() if t.strip()]
+
+    return GeneratedContentSchema(
+        hook=str(parsed.get("hook") or f"Key insight on {topic}"),
+        caption=str(parsed.get("caption") or f"Practical thoughts about {topic}."),
+        hashtags=[str(h) for h in hashtags][:6],
+        realistic_image_prompt=str(
+            parsed.get("realistic_image_prompt")
+            or f"Realistic editorial photograph of {topic}, natural daylight, authentic textures, no text"
         ),
     )
-    if not response.text:
-        raise RuntimeError("Empty text response from Gemini model.")
-    return GeneratedContentSchema.model_validate_json(response.text)
 
 
-def generate_realistic_image_data_url(image_prompt: str) -> str:
+def generate_realistic_image_data_url(image_prompt: str, topic: str) -> str:
     final_prompt = (
         f"Generate an authentic real-world photograph, natural daylight, "
         f"realistic textures, natural depth of field, no text, no watermark: {image_prompt}"
     )
 
-    last_error: Optional[Exception] = None
-    seen_models = set()
-
-    for model_name in IMAGE_MODELS:
-        if not model_name or model_name in seen_models:
+    for model_name in [IMAGE_MODEL, TEXT_MODEL]:
+        if not model_name:
             continue
-        seen_models.add(model_name)
-
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -169,12 +194,10 @@ def generate_realistic_image_data_url(image_prompt: str) -> str:
             image_bytes = _extract_image_bytes(response)
             if image_bytes:
                 return _bytes_to_jpeg_data_url(image_bytes)
-            last_error = RuntimeError(f"No image returned by model {model_name}")
-        except Exception as exc:
-            last_error = exc
+        except Exception:
             continue
 
-    raise RuntimeError(f"Failed to generate realistic image: {last_error}")
+    return _fallback_photo_data_url(topic)
 
 
 # --- API Routes ---
@@ -184,6 +207,7 @@ def root_status():
         "service": "Daily Content & Realistic Image API",
         "status": "running",
         "text_model": TEXT_MODEL,
+        "image_model": IMAGE_MODEL,
     }
 
 
@@ -256,7 +280,10 @@ def run_scheduled_generation(
 
     try:
         content_data = generate_text_and_prompt(topic=topic, slot=slot)
-        image_data_url = generate_realistic_image_data_url(content_data.realistic_image_prompt)
+        image_data_url = generate_realistic_image_data_url(
+            content_data.realistic_image_prompt,
+            topic=topic,
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Generation failed: {str(exc)}")
 
