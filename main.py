@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import re
+import traceback
 import uuid
 from datetime import datetime
 from io import BytesIO
@@ -285,7 +286,11 @@ def run_scheduled_generation(
             topic=topic,
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Generation failed: {str(exc)}")
+        print(traceback.format_exc(), flush=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"{type(exc).__name__}: {str(exc)}",
+        )
 
     hashtags_formatted = " ".join(
         tag if tag.startswith("#") else f"#{tag}" for tag in content_data.hashtags
