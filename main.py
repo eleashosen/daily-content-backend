@@ -2,6 +2,9 @@ import base64
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import traceback
 import urllib.error
 import urllib.parse
@@ -26,6 +29,7 @@ CRON_SECRET = os.getenv("CRON_SECRET", "change-this-secret-token").strip()
 TEXT_MODEL = os.getenv("TEXT_MODEL", "gemini-3.8-flash").strip()
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-2.5-flash-image").strip()
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free").strip()
+ENABLE_SHORT_VIDEO = os.getenv("ENABLE_SHORT_VIDEO", "true").strip().lower() == "true"
 
 DATA_FILE = Path("data.json")
 
@@ -34,7 +38,7 @@ if not GEMINI_API_KEY and not OPENROUTER_API_KEY:
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-app = FastAPI(title="Daily Content & Realistic Image API")
+app = FastAPI(title="Daily Content, Realistic Image & Short Video API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -187,6 +191,64 @@ def _fallback_photo_data_url(topic: str) -> str:
     img.save(buffered, format="JPEG", quality=80)
     b64_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
     return f"data:image/jpeg;base64,{b64_str}"
+
+
+def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 6) -> Optional[str]:
+    """Creates a lightweight vertical 9:16 MP4 short video from the image using ffmpeg if available."""
+    if not ENABLE_SHORT_VIDEO:
+        return None
+    if not shutil.which("ffmpeg"):
+        return None
+    if not image_data_url or "," not in image_data_url:
+        return None
+
+    try:
+        b64_part = image_data_url.split(",", 1)[1]
+        img_bytes = base64.b64decode(b64_part)
+        img = Image.open(BytesIO(img_bytes)).convert("RGB")
+        # 720x1280 vertical short video dimensions for fast low-memory encoding
+        canvas = Image.new("RGB", (720, 1280), color=(15, 23, 42))
+        resized = img.copy()
+        resized.thumbnail((720, 1080))
+        x = (720 - resized.width) // 2
+        y = (1280 - resized.height) // 2
+        canvas.paste(resized, (x, y))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_jpg = Path(tmpdir) / "frame.jpg"
+            out_mp4 = Path(tmpdir) / "short.mp4"
+            canvas.save(in_jpg, format="JPEG", quality=85)
+
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loop",
+                "1",
+                "-i",
+                str(in_jpg),
+                "-t",
+                str(duration_sec),
+                "-vf",
+                "scale=720:1280,zoompan=z='min(zoom+0.0008,1.12)':d=150:s=720x1280:fps=25",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "28",
+                "-movflags",
+                "+faststart",
+                str(out_mp4),
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+            if out_mp4.exists() and out_mp4.stat().st_size > 1000:
+                mp4_b64 = base64.b64encode(out_mp4.read_bytes()).decode("utf-8")
+                return f"data:video/mp4;base64,{mp4_b64}"
+    except Exception as exc:
+        print(f"[Short video skipped] {type(exc).__name__}: {exc}", flush=True)
+    return None
 
 
 # --- Text & Image Generators ---
@@ -343,10 +405,12 @@ def generate_realistic_image_data_url(image_prompt: str, topic: str) -> str:
 @app.get("/")
 def root_status():
     return {
-        "service": "Daily Content & Realistic Image API",
+        "service": "Daily Content, Realistic Image & Short Video API",
         "status": "running",
         "gemini_enabled": bool(gemini_client),
         "openrouter_enabled": bool(OPENROUTER_API_KEY),
+        "short_video_enabled": ENABLE_SHORT_VIDEO,
+        "ffmpeg_available": bool(shutil.which("ffmpeg")),
         "text_model": TEXT_MODEL,
         "openrouter_model": OPENROUTER_MODEL,
     }
@@ -429,6 +493,7 @@ def run_scheduled_generation(
             content_data.realistic_image_prompt,
             topic=topic,
         )
+        video_data_url = _generate_short_video_data_url(image_data_url, duration_sec=6)
     except Exception as exc:
         print(traceback.format_exc(), flush=True)
         raise HTTPException(
@@ -448,6 +513,7 @@ def run_scheduled_generation(
         "topic": topic,
         "caption": full_caption,
         "image_data_url": image_data_url,
+        "video_data_url": video_data_url,
         "status": "ready",
         "created_at": datetime.now().isoformat(),
     }
