@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ from typing import List, Optional
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 from pydantic import BaseModel
 
 # --- Environment & Model Configuration ---
@@ -38,7 +39,7 @@ if not GEMINI_API_KEY and not OPENROUTER_API_KEY:
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-app = FastAPI(title="Daily Content, Realistic Photo & Short Video API")
+app = FastAPI(title="Daily Content, Dynamic Motion & Short Video API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -62,6 +63,7 @@ class GeneratedContentSchema(BaseModel):
     caption: str
     hashtags: List[str]
     realistic_image_prompt: str
+    motion_prompt: str
 
 
 # --- Storage Helpers ---
@@ -112,27 +114,86 @@ def _extract_json_block(raw_text: str) -> dict:
     return json.loads(cleaned)
 
 
-def _normalize_schema(parsed: dict, topic: str) -> GeneratedContentSchema:
+def _pick_random_scene_angle(topic: str, slot: int, recent_topics_or_hooks: List[str]) -> dict:
+    rng = random.SystemRandom()
+    is_romantic = "রোমান্টিক" in topic or "romantic" in topic.lower()
+
+    if is_romantic:
+        variations = [
+            {
+                "scene": "a young man and young woman sitting across a cozy wooden cafe table with steaming coffee cups, smiling softly, leaning in slightly, and sharing an affectionate romantic moment",
+                "lighting": "warm golden afternoon sunlight through cafe glass with soft bokeh lights",
+                "movement": "slow camera push-in, gentle coffee steam rising, soft warm light shifts, natural smiling expressions and hand gesture",
+                "angle": "medium two-shot across the coffee table",
+            },
+            {
+                "scene": "a young man and young woman sharing coffee at a quiet window booth in a restaurant, laughing gently and expressing deep affection and warmth",
+                "lighting": "soft evening ambient cafe lamps and warm golden highlights",
+                "movement": "smooth lateral camera pan, subtle head tilt and warm smile, rising coffee aroma/steam, shifting bokeh background",
+                "angle": "over-the-table candid medium shot",
+            },
+            {
+                "scene": "a young man and young woman holding warm coffee mugs at an intimate corner table, exchanging a tender loving glance and quiet conversation",
+                "lighting": "soft natural daylight with warm amber reflections on ceramic cups",
+                "movement": "gentle dolly-in motion, expressive eye contact and soft smile, delicate floating light dust/bokeh",
+                "angle": "intimate medium close-up across the table",
+            },
+        ]
+    else:
+        variations = [
+            {
+                "scene": f"real-world action scene showing {topic} in progress with authentic people, tools, and natural environment",
+                "lighting": "crisp natural daylight with balanced shadows",
+                "movement": "dynamic tracking camera movement, active hands/objects in motion, subtle depth shift",
+                "angle": "dynamic medium action shot",
+            },
+            {
+                "scene": f"close-up to medium real-world story of {topic} unfolding naturally in a practical setting",
+                "lighting": "warm directional light highlighting real textures",
+                "movement": "smooth camera glide, continuous subject movement, lively environmental motion",
+                "angle": "angled storytelling medium shot",
+            },
+        ]
+
+    choice = rng.choice(variations)
+    nonce = rng.randint(10000, 999999)
+    recent_hint = (
+        f"Avoid repeating these recent hooks/phrases: {' | '.join(recent_topics_or_hooks[-4:])}"
+        if recent_topics_or_hooks
+        else "Make this completely fresh and original."
+    )
+    return {
+        **choice,
+        "nonce": nonce,
+        "slot_focus": "fresh morning spark & action" if slot == 1 else "deeper emotional/practical story",
+        "recent_hint": recent_hint,
+    }
+
+
+def _normalize_schema(parsed: dict, topic: str, angle: dict) -> GeneratedContentSchema:
     hashtags = parsed.get("hashtags") or []
     if isinstance(hashtags, str):
         hashtags = [t.strip() for t in hashtags.split() if t.strip()]
 
     default_photo_prompt = (
-        f"Candid real-world photograph taken with a 35mm DSLR camera showing a young man and young woman "
-        f"sitting across a cozy cafe table drinking coffee and sharing an affectionate romantic moment, "
-        f"warm natural window light, realistic skin and fabric textures, shallow depth of field, "
-        f"no cartoon, no illustration, no 3D render, no text or watermark"
-        if "রোমান্টিক" in topic or "romantic" in topic.lower()
-        else f"Candid real-world photograph taken with a 35mm camera depicting {topic}, "
-        f"natural lighting, authentic textures, shallow depth of field, "
-        f"no cartoon, no illustration, no 3D render, no text or watermark"
+        f"Candid real-world photograph taken with a real 35mm camera showing {angle['scene']}, "
+        f"{angle['lighting']}, {angle['angle']}, authentic skin and coffee textures, natural depth of field, "
+        f"no cartoon, no 3D render, no text or watermark"
+    )
+    default_motion_prompt = (
+        f"Animated motion sequence based on {topic}: {angle['movement']}, "
+        f"fluid continuous movement throughout every second, no static freeze"
     )
 
     return GeneratedContentSchema(
-        hook=str(parsed.get("hook") or f"{topic} — একটি বিশেষ মুহূর্ত"),
-        caption=str(parsed.get("caption") or f"{topic} নিয়ে আজকের সুন্দর অনুভূতি ও কথা।"),
+        hook=str(parsed.get("hook") or f"{topic} — নতুন মুহূর্ত #{angle['nonce']}"),
+        caption=str(
+            parsed.get("caption")
+            or f"{angle['scene'].capitalize()}. {angle['lighting'].capitalize()}."
+        ),
         hashtags=[str(h) for h in hashtags][:6],
         realistic_image_prompt=str(parsed.get("realistic_image_prompt") or default_photo_prompt),
+        motion_prompt=str(parsed.get("motion_prompt") or default_motion_prompt),
     )
 
 
@@ -166,7 +227,7 @@ def _bytes_to_jpeg_data_url(image_bytes: bytes) -> str:
 
 def _fetch_realistic_photo_via_web(prompt_text: str) -> Optional[bytes]:
     encoded_prompt = urllib.parse.quote(prompt_text[:320])
-    seed = uuid.uuid4().int % 1000000
+    seed = random.SystemRandom().randint(1, 9999999)
     url = (
         f"https://image.pollinations.ai/prompt/{encoded_prompt}"
         f"?width=1080&height=1350&seed={seed}&nologo=true"
@@ -191,17 +252,37 @@ def _fetch_realistic_photo_via_web(prompt_text: str) -> Optional[bytes]:
 
 
 def _fallback_photo_data_url(topic: str) -> str:
-    img = Image.new("RGB", (800, 1000), color=(38, 28, 34))
+    # Create a rich gradient atmospheric background with soft bokeh instead of a plain flat box
+    w, h = 900, 1125
+    img = Image.new("RGB", (w, h), color=(36, 20, 28))
     draw = ImageDraw.Draw(img)
-    draw.rectangle([40, 40, 760, 960], outline=(214, 158, 172), width=3)
-    draw.text((80, 460), f"Topic: {topic[:45]}", fill=(250, 240, 245))
+    for y in range(h):
+        ratio = y / max(1, h - 1)
+        r = int(46 * (1 - ratio) + 22 * ratio)
+        g = int(22 * (1 - ratio) + 16 * ratio)
+        b = int(34 * (1 - ratio) + 32 * ratio)
+        draw.line([(0, y), (w, y)], fill=(r, g, b))
+
+    rng = random.SystemRandom()
+    for _ in range(18):
+        cx = rng.randint(60, w - 60)
+        cy = rng.randint(80, h - 80)
+        rad = rng.randint(35, 110)
+        tint = (
+            min(255, 120 + rng.randint(0, 90)),
+            min(255, 65 + rng.randint(0, 65)),
+            min(255, 95 + rng.randint(0, 75)),
+        )
+        draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=tint)
+
+    img = img.filter(ImageFilter.GaussianBlur(radius=28))
     buffered = BytesIO()
-    img.save(buffered, format="JPEG", quality=82)
+    img.save(buffered, format="JPEG", quality=86)
     b64_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
     return f"data:image/jpeg;base64,{b64_str}"
 
 
-def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 7) -> Optional[str]:
+def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 8) -> Optional[str]:
     if not ENABLE_SHORT_VIDEO:
         return None
     if not shutil.which("ffmpeg"):
@@ -213,19 +294,29 @@ def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 7) -
         b64_part = image_data_url.split(",", 1)[1]
         img_bytes = base64.b64decode(b64_part)
         img = Image.open(BytesIO(img_bytes)).convert("RGB")
-        canvas = Image.new("RGB", (720, 1280), color=(24, 18, 22))
-        resized = img.copy()
-        resized.thumbnail((720, 1080))
-        x = (720 - resized.width) // 2
-        y = (1280 - resized.height) // 2
-        canvas.paste(resized, (x, y))
+        # Oversized source image so pan/drift across frames has real motion without black edges
+        pan_canvas = Image.new("RGB", (1080, 1620), color=(28, 18, 24))
+        fitted = img.copy()
+        fitted.thumbnail((1080, 1620))
+        px = (1080 - fitted.width) // 2
+        py = (1620 - fitted.height) // 2
+        pan_canvas.paste(fitted, (px, py))
 
         with tempfile.TemporaryDirectory() as tmpdir:
             in_jpg = Path(tmpdir) / "frame.jpg"
             out_mp4 = Path(tmpdir) / "short.mp4"
-            canvas.save(in_jpg, format="JPEG", quality=88)
+            pan_canvas.save(in_jpg, format="JPEG", quality=88)
 
-            frames = duration_sec * 25
+            fps = 24
+            total_frames = duration_sec * fps
+            # Continuous horizontal + vertical drift + subtle zoom oscillation
+            vf = (
+                f"scale=1080:1620,"
+                f"crop=720:1280:"
+                f"x='180+140*sin(2*PI*t/{duration_sec})':"
+                f"y='170+130*cos(2*PI*t/{duration_sec})',"
+                f"scale=720:1280,fps={fps}"
+            )
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -236,7 +327,7 @@ def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 7) -
                 "-t",
                 str(duration_sec),
                 "-vf",
-                f"scale=720:1280,zoompan=z='min(zoom+0.0007,1.12)':d={frames}:s=720x1280:fps=25",
+                vf,
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -249,7 +340,7 @@ def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 7) -
                 "+faststart",
                 str(out_mp4),
             ]
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=50)
             if out_mp4.exists() and out_mp4.stat().st_size > 1000:
                 mp4_b64 = base64.b64encode(out_mp4.read_bytes()).decode("utf-8")
                 return f"data:video/mp4;base64,{mp4_b64}"
@@ -259,50 +350,42 @@ def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 7) -
 
 
 # --- Text & Image Generators ---
-def _build_post_prompt(topic: str, slot: int, all_topics: List[str]) -> str:
-    slot_angle = (
-        "vivid story scene and heartfelt opening hook"
-        if slot == 1
-        else "warm emotional reflection, relatable feeling, and closing takeaway"
-    )
+def _build_post_prompt(topic: str, slot: int, all_topics: List[str], angle: dict) -> str:
     other_topics = [t for t in all_topics if t != topic]
     avoid_clause = (
-        f"Do NOT mix in unrelated topics such as: {', '.join(other_topics[:4])}."
+        f"Do NOT drift into unrelated topics such as: {', '.join(other_topics[:4])}."
         if other_topics
         else "Stay strictly focused on this exact topic."
     )
 
-    romantic_guidance = ""
-    if "রোমান্টিক" in topic or "romantic" in topic.lower():
-        romantic_guidance = (
-            "For 'রোমান্টিক' / romantic content, craft a concrete, natural real-life scene—such as a young man and "
-            "young woman sitting together at a cozy restaurant/cafe table with coffee cups, smiling warmly, making eye "
-            "contact, and expressing genuine affection and love in natural Bengali. Make 'realistic_image_prompt' "
-            "describe this exact real-camera photograph in vivid detail."
-        )
-
     return f"""
-    Create a social media post strictly for the topic: "{topic}".
-    Slot #{slot} focus: {slot_angle}.
-    {romantic_guidance}
+    Generate a fresh, randomly varied social media post strictly for topic: "{topic}".
+    Random variation ID: {angle['nonce']}
+    Slot #{slot} focus: {angle['slot_focus']}
+    Scene idea: {angle['scene']}
+    Lighting & mood: {angle['lighting']}
+    Animation / movement idea: {angle['movement']}
+    {angle['recent_hint']}
 
     Strict Rules:
-    1. Every part ("hook", "caption", "realistic_image_prompt") MUST match "{topic}" directly.
+    1. Everything in "hook", "caption", "realistic_image_prompt", and "motion_prompt" MUST be directly about "{topic}" and make this generation distinct every time.
     2. {avoid_clause}
-    3. Write "hook" and "caption" in natural, expressive Bengali when "{topic}" is in Bengali (or English if "{topic}" is in English).
-    4. "realistic_image_prompt" MUST be in English and describe a candid real-world photograph taken with a real camera (natural lighting, authentic skin/coffee/table/restaurant textures, natural depth of field, NO cartoon, NO 3D render, NO anime/illustration, NO text or watermark).
+    3. Write "hook" and "caption" in natural, heartfelt Bengali when "{topic}" is in Bengali (or English if "{topic}" is in English).
+    4. "realistic_image_prompt" MUST be in English and describe a realistic real-camera photograph (authentic lighting, real textures, natural depth of field, NO cartoon, NO 3D render, NO text or watermark).
+    5. "motion_prompt" MUST be in English and describe continuous animated movement across the scene (camera pan/zoom, expressive action, ambient motion).
 
     Return ONLY valid JSON with these exact keys:
     {{
-      "hook": "engaging opening line directly about {topic}",
-      "caption": "expressive, natural post caption matching {topic}",
+      "hook": "fresh catchy hook for {topic}",
+      "caption": "natural post caption matching the scene and {topic}",
       "hashtags": ["#tag1", "#tag2", "#tag3", "#tag4"],
-      "realistic_image_prompt": "candid real camera photograph description matching the scene"
+      "realistic_image_prompt": "real camera photo description",
+      "motion_prompt": "continuous animated movement description"
     }}
     """
 
 
-def _generate_via_gemini(prompt: str, topic: str) -> GeneratedContentSchema:
+def _generate_via_gemini(prompt: str, topic: str, angle: dict) -> GeneratedContentSchema:
     if not gemini_client:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
     response = gemini_client.models.generate_content(
@@ -313,10 +396,10 @@ def _generate_via_gemini(prompt: str, topic: str) -> GeneratedContentSchema:
     if not raw_text.strip():
         raise RuntimeError("Empty text response from Gemini.")
     parsed = _extract_json_block(raw_text)
-    return _normalize_schema(parsed, topic)
+    return _normalize_schema(parsed, topic, angle)
 
 
-def _generate_via_openrouter(prompt: str, topic: str) -> GeneratedContentSchema:
+def _generate_via_openrouter(prompt: str, topic: str, angle: dict) -> GeneratedContentSchema:
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY is not configured.")
 
@@ -356,31 +439,38 @@ def _generate_via_openrouter(prompt: str, topic: str) -> GeneratedContentSchema:
         raise RuntimeError("Empty text response from OpenRouter.")
 
     parsed = _extract_json_block(str(content))
-    return _normalize_schema(parsed, topic)
+    return _normalize_schema(parsed, topic, angle)
 
 
 def generate_text_and_prompt(
     topic: str,
     slot: int,
     all_topics: Optional[List[str]] = None,
+    recent_hooks: Optional[List[str]] = None,
 ) -> GeneratedContentSchema:
+    angle = _pick_random_scene_angle(
+        topic=topic,
+        slot=slot,
+        recent_topics_or_hooks=recent_hooks or [],
+    )
     prompt = _build_post_prompt(
         topic=topic,
         slot=slot,
         all_topics=all_topics or [topic],
+        angle=angle,
     )
     errors = []
 
     if gemini_client:
         try:
-            return _generate_via_gemini(prompt, topic)
+            return _generate_via_gemini(prompt, topic, angle)
         except Exception as exc:
             print(f"[Gemini text fallback -> trying OpenRouter] {type(exc).__name__}: {exc}", flush=True)
             errors.append(f"Gemini: {exc}")
 
     if OPENROUTER_API_KEY:
         try:
-            return _generate_via_openrouter(prompt, topic)
+            return _generate_via_openrouter(prompt, topic, angle)
         except Exception as exc:
             print(f"[OpenRouter text error] {type(exc).__name__}: {exc}", flush=True)
             errors.append(f"OpenRouter: {exc}")
@@ -421,7 +511,7 @@ def generate_realistic_image_data_url(image_prompt: str, topic: str) -> str:
 @app.get("/")
 def root_status():
     return {
-        "service": "Daily Content, Realistic Photo & Short Video API",
+        "service": "Daily Content, Dynamic Motion & Short Video API",
         "status": "running",
         "gemini_enabled": bool(gemini_client),
         "openrouter_enabled": bool(OPENROUTER_API_KEY),
@@ -444,96 +534,4 @@ def get_settings():
 
 
 @app.post("/api/settings")
-def update_settings(payload: SettingsPayload):
-    cleaned_topics = [t.strip() for t in payload.topics if t.strip()]
-    if not cleaned_topics:
-        raise HTTPException(status_code=400, detail="At least one valid topic is required.")
-
-    store = load_store()
-    store["settings"] = {
-        "topics": cleaned_topics,
-        "slot_1_time": payload.slot_1_time,
-        "slot_2_time": payload.slot_2_time,
-        "reminder_enabled": payload.reminder_enabled,
-    }
-    save_store(store)
-    return {"message": "Settings updated", "settings": store["settings"]}
-
-
-@app.get("/api/contents/today")
-def get_today_contents():
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    store = load_store()
-    today_items = [item for item in store["contents"] if item.get("date") == today_str]
-    return {"date": today_str, "items": today_items}
-
-
-@app.patch("/api/contents/{content_id}/posted")
-def mark_as_posted(content_id: str):
-    store = load_store()
-    for item in store["contents"]:
-        if item.get("id") == content_id:
-            item["status"] = "posted"
-            item["posted_at"] = datetime.now().isoformat()
-            save_store(store)
-            return {"message": "Marked as posted", "item": item}
-    raise HTTPException(status_code=404, detail="Content item not found.")
-
-
-@app.post("/api/cron/generate")
-def run_scheduled_generation(
-    slot: int = 1,
-    x_cron_secret: Optional[str] = Header(default=None),
-):
-    if x_cron_secret != CRON_SECRET:
-        raise HTTPException(status_code=401, detail="Unauthorized cron trigger")
-
-    if slot not in (1, 2):
-        raise HTTPException(status_code=400, detail="Slot must be 1 or 2.")
-
-    store = load_store()
-    topics = [t.strip() for t in store["settings"].get("topics", []) if str(t).strip()]
-    if not topics:
-        raise HTTPException(status_code=400, detail="No topics configured.")
-
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    topic = topics[(slot - 1) % len(topics)]
-
-    try:
-        content_data = generate_text_and_prompt(
-            topic=topic,
-            slot=slot,
-            all_topics=topics,
-        )
-        image_data_url = generate_realistic_image_data_url(
-            content_data.realistic_image_prompt,
-            topic=topic,
-        )
-        video_data_url = _generate_short_video_data_url(image_data_url, duration_sec=7)
-    except Exception as exc:
-        print(traceback.format_exc(), flush=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"{type(exc).__name__}: {str(exc)}",
-        )
-
-    hashtags_formatted = " ".join(
-        tag if tag.startswith("#") else f"#{tag}" for tag in content_data.hashtags
-    )
-    full_caption = f"{content_data.hook}\n\n{content_data.caption}\n\n{hashtags_formatted}".strip()
-
-    new_item = {
-        "id": uuid.uuid4().hex[:10],
-        "date": today_str,
-        "slot": slot,
-        "topic": topic,
-        "caption": full_caption,
-        "image_data_url": image_data_url,
-        "video_data_url": video_data_url,
-        "status": "ready",
-        "created_at": datetime.now().isoformat(),
-    }
-
-    store["contents"].append(new_item)
-    save_store(store)
-    return {"status": "success", "item": new_item}
+def update_sett
