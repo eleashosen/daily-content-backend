@@ -38,7 +38,7 @@ if not GEMINI_API_KEY and not OPENROUTER_API_KEY:
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-app = FastAPI(title="Daily Content, Realistic Image & Short Video API")
+app = FastAPI(title="Daily Content, Realistic Photo & Short Video API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -68,7 +68,7 @@ class GeneratedContentSchema(BaseModel):
 def default_store() -> dict:
     return {
         "settings": {
-            "topics": ["Business growth tips", "Practical tech productivity"],
+            "topics": ["রোমান্টিক", "Business growth tips"],
             "slot_1_time": "09:00",
             "slot_2_time": "16:00",
             "reminder_enabled": True,
@@ -117,14 +117,22 @@ def _normalize_schema(parsed: dict, topic: str) -> GeneratedContentSchema:
     if isinstance(hashtags, str):
         hashtags = [t.strip() for t in hashtags.split() if t.strip()]
 
+    default_photo_prompt = (
+        f"Candid real-world photograph taken with a 35mm DSLR camera showing a young man and young woman "
+        f"sitting across a cozy cafe table drinking coffee and sharing an affectionate romantic moment, "
+        f"warm natural window light, realistic skin and fabric textures, shallow depth of field, "
+        f"no cartoon, no illustration, no 3D render, no text or watermark"
+        if "রোমান্টিক" in topic or "romantic" in topic.lower()
+        else f"Candid real-world photograph taken with a 35mm camera depicting {topic}, "
+        f"natural lighting, authentic textures, shallow depth of field, "
+        f"no cartoon, no illustration, no 3D render, no text or watermark"
+    )
+
     return GeneratedContentSchema(
-        hook=str(parsed.get("hook") or f"Focus on {topic} today"),
-        caption=str(parsed.get("caption") or f"Key takeaways about {topic}."),
+        hook=str(parsed.get("hook") or f"{topic} — একটি বিশেষ মুহূর্ত"),
+        caption=str(parsed.get("caption") or f"{topic} নিয়ে আজকের সুন্দর অনুভূতি ও কথা।"),
         hashtags=[str(h) for h in hashtags][:6],
-        realistic_image_prompt=str(
-            parsed.get("realistic_image_prompt")
-            or f"Realistic real-world photograph specifically showing {topic}, natural daylight, authentic textures, no text or watermark"
-        ),
+        realistic_image_prompt=str(parsed.get("realistic_image_prompt") or default_photo_prompt),
     )
 
 
@@ -151,13 +159,13 @@ def _bytes_to_jpeg_data_url(image_bytes: bytes) -> str:
     img = Image.open(BytesIO(image_bytes)).convert("RGB")
     img.thumbnail((1080, 1350))
     buffered = BytesIO()
-    img.save(buffered, format="JPEG", quality=85, optimize=True)
+    img.save(buffered, format="JPEG", quality=88, optimize=True)
     b64_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
     return f"data:image/jpeg;base64,{b64_str}"
 
 
 def _fetch_realistic_photo_via_web(prompt_text: str) -> Optional[bytes]:
-    encoded_prompt = urllib.parse.quote(prompt_text[:300])
+    encoded_prompt = urllib.parse.quote(prompt_text[:320])
     seed = uuid.uuid4().int % 1000000
     url = (
         f"https://image.pollinations.ai/prompt/{encoded_prompt}"
@@ -183,18 +191,17 @@ def _fetch_realistic_photo_via_web(prompt_text: str) -> Optional[bytes]:
 
 
 def _fallback_photo_data_url(topic: str) -> str:
-    img = Image.new("RGB", (800, 1000), color=(32, 41, 56))
+    img = Image.new("RGB", (800, 1000), color=(38, 28, 34))
     draw = ImageDraw.Draw(img)
-    draw.rectangle([40, 40, 760, 960], outline=(148, 163, 184), width=3)
-    draw.text((80, 460), f"Topic: {topic[:45]}", fill=(241, 245, 249))
+    draw.rectangle([40, 40, 760, 960], outline=(214, 158, 172), width=3)
+    draw.text((80, 460), f"Topic: {topic[:45]}", fill=(250, 240, 245))
     buffered = BytesIO()
-    img.save(buffered, format="JPEG", quality=80)
+    img.save(buffered, format="JPEG", quality=82)
     b64_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
     return f"data:image/jpeg;base64,{b64_str}"
 
 
-def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 6) -> Optional[str]:
-    """Creates a lightweight vertical 9:16 MP4 short video from the image using ffmpeg if available."""
+def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 7) -> Optional[str]:
     if not ENABLE_SHORT_VIDEO:
         return None
     if not shutil.which("ffmpeg"):
@@ -206,8 +213,7 @@ def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 6) -
         b64_part = image_data_url.split(",", 1)[1]
         img_bytes = base64.b64decode(b64_part)
         img = Image.open(BytesIO(img_bytes)).convert("RGB")
-        # 720x1280 vertical short video dimensions for fast low-memory encoding
-        canvas = Image.new("RGB", (720, 1280), color=(15, 23, 42))
+        canvas = Image.new("RGB", (720, 1280), color=(24, 18, 22))
         resized = img.copy()
         resized.thumbnail((720, 1080))
         x = (720 - resized.width) // 2
@@ -217,8 +223,9 @@ def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 6) -
         with tempfile.TemporaryDirectory() as tmpdir:
             in_jpg = Path(tmpdir) / "frame.jpg"
             out_mp4 = Path(tmpdir) / "short.mp4"
-            canvas.save(in_jpg, format="JPEG", quality=85)
+            canvas.save(in_jpg, format="JPEG", quality=88)
 
+            frames = duration_sec * 25
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -229,7 +236,7 @@ def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 6) -
                 "-t",
                 str(duration_sec),
                 "-vf",
-                "scale=720:1280,zoompan=z='min(zoom+0.0008,1.12)':d=150:s=720x1280:fps=25",
+                f"scale=720:1280,zoompan=z='min(zoom+0.0007,1.12)':d={frames}:s=720x1280:fps=25",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -237,7 +244,7 @@ def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 6) -
                 "-preset",
                 "ultrafast",
                 "-crf",
-                "28",
+                "26",
                 "-movflags",
                 "+faststart",
                 str(out_mp4),
@@ -254,34 +261,43 @@ def _generate_short_video_data_url(image_data_url: str, duration_sec: int = 6) -
 # --- Text & Image Generators ---
 def _build_post_prompt(topic: str, slot: int, all_topics: List[str]) -> str:
     slot_angle = (
-        "practical morning action tip and real-world example"
+        "vivid story scene and heartfelt opening hook"
         if slot == 1
-        else "deeper insight, common mistake to avoid, and takeaway"
+        else "warm emotional reflection, relatable feeling, and closing takeaway"
     )
     other_topics = [t for t in all_topics if t != topic]
     avoid_clause = (
-        f"Do NOT drift into unrelated topics such as: {', '.join(other_topics[:4])}."
+        f"Do NOT mix in unrelated topics such as: {', '.join(other_topics[:4])}."
         if other_topics
-        else "Stay strictly focused on the given topic."
+        else "Stay strictly focused on this exact topic."
     )
 
+    romantic_guidance = ""
+    if "রোমান্টিক" in topic or "romantic" in topic.lower():
+        romantic_guidance = (
+            "For 'রোমান্টিক' / romantic content, craft a concrete, natural real-life scene—such as a young man and "
+            "young woman sitting together at a cozy restaurant/cafe table with coffee cups, smiling warmly, making eye "
+            "contact, and expressing genuine affection and love in natural Bengali. Make 'realistic_image_prompt' "
+            "describe this exact real-camera photograph in vivid detail."
+        )
+
     return f"""
-    You are creating a social media post strictly about THIS exact topic: "{topic}".
+    Create a social media post strictly for the topic: "{topic}".
     Slot #{slot} focus: {slot_angle}.
+    {romantic_guidance}
 
     Strict Rules:
-    1. Every single sentence in "hook", "caption", and "realistic_image_prompt" MUST be directly about "{topic}".
+    1. Every part ("hook", "caption", "realistic_image_prompt") MUST match "{topic}" directly.
     2. {avoid_clause}
-    3. Do NOT write generic motivational quotes or unrelated advice unless it directly explains or demonstrates "{topic}".
-    4. If "{topic}" is written in Bengali (Bangla), write the "hook" and "caption" in natural, clear Bengali (with relevant hashtags and an English "realistic_image_prompt" for best photo generation). If "{topic}" is in English, write in clear English.
-    5. "realistic_image_prompt" must describe a real-world photograph specifically showing "{topic}" in action, with natural lighting, authentic textures, realistic camera lens, no cartoon, no 3D render, no text or watermark.
+    3. Write "hook" and "caption" in natural, expressive Bengali when "{topic}" is in Bengali (or English if "{topic}" is in English).
+    4. "realistic_image_prompt" MUST be in English and describe a candid real-world photograph taken with a real camera (natural lighting, authentic skin/coffee/table/restaurant textures, natural depth of field, NO cartoon, NO 3D render, NO anime/illustration, NO text or watermark).
 
     Return ONLY valid JSON with these exact keys:
     {{
-      "hook": "short engaging hook directly about {topic}",
-      "caption": "clear practical post body directly focused on {topic}",
-      "hashtags": ["#relevantTag1", "#relevantTag2", "#relevantTag3", "#relevantTag4"],
-      "realistic_image_prompt": "detailed real-world photograph specifically depicting {topic}"
+      "hook": "engaging opening line directly about {topic}",
+      "caption": "expressive, natural post caption matching {topic}",
+      "hashtags": ["#tag1", "#tag2", "#tag3", "#tag4"],
+      "realistic_image_prompt": "candid real camera photograph description matching the scene"
     }}
     """
 
@@ -359,7 +375,7 @@ def generate_text_and_prompt(
         try:
             return _generate_via_gemini(prompt, topic)
         except Exception as exc:
-            print(f"[Gemini text fallback] {type(exc).__name__}: {exc}", flush=True)
+            print(f"[Gemini text fallback -> trying OpenRouter] {type(exc).__name__}: {exc}", flush=True)
             errors.append(f"Gemini: {exc}")
 
     if OPENROUTER_API_KEY:
@@ -374,8 +390,8 @@ def generate_text_and_prompt(
 
 def generate_realistic_image_data_url(image_prompt: str, topic: str) -> str:
     final_prompt = (
-        f"Authentic real-world photograph specifically about '{topic}', natural daylight, "
-        f"realistic textures, natural depth of field, no text, no watermark: {image_prompt}"
+        f"Candid real-world photograph taken with a real camera, authentic natural lighting, "
+        f"real textures, natural depth of field, no cartoon, no 3D render, no text, no watermark: {image_prompt}"
     )
 
     if gemini_client:
@@ -405,7 +421,7 @@ def generate_realistic_image_data_url(image_prompt: str, topic: str) -> str:
 @app.get("/")
 def root_status():
     return {
-        "service": "Daily Content, Realistic Image & Short Video API",
+        "service": "Daily Content, Realistic Photo & Short Video API",
         "status": "running",
         "gemini_enabled": bool(gemini_client),
         "openrouter_enabled": bool(OPENROUTER_API_KEY),
@@ -493,7 +509,7 @@ def run_scheduled_generation(
             content_data.realistic_image_prompt,
             topic=topic,
         )
-        video_data_url = _generate_short_video_data_url(image_data_url, duration_sec=6)
+        video_data_url = _generate_short_video_data_url(image_data_url, duration_sec=7)
     except Exception as exc:
         print(traceback.format_exc(), flush=True)
         raise HTTPException(
